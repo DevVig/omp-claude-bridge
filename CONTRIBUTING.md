@@ -40,6 +40,12 @@ bun run test        # node --test unit suite
 
 Please make sure both pass. CI runs the same two checks on every pull request.
 
+For changes to OMP imports or provider registration, run `bun run test:omp`.
+It checks model discovery with the project's OMP CLI and only the bridge's
+runtime dependencies. To check a standalone OMP binary instead, run
+`node --test tests/omp-discovery.mjs` with that binary on `PATH`.
+Neither check needs a Claude login or sends a prompt.
+
 ## Coding guidelines
 
 - TypeScript, ESM, tabs for indentation (match the surrounding files).
