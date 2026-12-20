@@ -1,4 +1,5 @@
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
+import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 
 // Canonical selection + display order for the model picker.
 // `resolveModel` returns the first partial match, so `opus` resolves to the first-listed opus entry.
@@ -31,10 +32,20 @@ export function buildModels(piAiModels: readonly CatalogModel[]) {
 		});
 }
 
-// User-selectable context-window policy (see provider.contextWindow in config).
-//   "auto"  - per-model default policy (measured SDK behavior).
-//   "1m"    - force 1M: only register 1M-capable models, request [1m] where needed.
-//   "200k"  - force 200K: only register 200K-capable models, request bare model ids.
+// OMP 19 lists native levels in efforts; effortMap only contains overrides.
+export function claudeCodeEffort(thinking: Model["thinking"], level?: string): EffortLevel | undefined {
+	if (!level || level === "off") return undefined;
+	const mapped = thinking?.effortMap?.[level as Effort];
+	switch (mapped ?? level) {
+		case "minimal": case "low": return "low";
+		case "medium": return "medium";
+		case "high": return "high";
+		case "xhigh": return mapped === "xhigh" || thinking?.efforts.includes("xhigh" as Effort) ? "xhigh" : "max";
+		case "max": return "max";
+	}
+}
+
+// A preference for the unsuffixed picker entry, not a filter on available windows.
 export type ContextWindowMode = "auto" | "1m" | "200k";
 
 export type LongContextSettings = {
@@ -54,17 +65,11 @@ const ONE_M_CONTEXT = 1_000_000;
 // Measured Claude Agent SDK subscription/OAuth behavior. Do not infer this from
 // pi-ai's advertised contextWindow: bare Opus 4.7 serves 1M, bare Opus 4.8 does
 // not, bare Fable 5 serves 200K while claude-fable-5[1m] serves 1M, and [1m]
-// entitlement differs by model. Returns null when a model has no runtime for the
-// requested forced window (that model is hidden from the picker in that mode).
-export function resolveClaudeCodeRuntimeModel(modelId: string, settings: LongContextSettings): ClaudeCodeRuntimeModel | null {
-	switch (settings.contextWindow) {
-		case "1m":
-			return resolveForcedOneMRuntimeModel(modelId);
-		case "200k":
-			return resolveForcedTwoHundredKRuntimeModel(modelId);
-		case "auto":
-			return resolveAutoRuntimeModel(modelId, settings);
-	}
+// entitlement differs by model. Only explicit suffixes require an exact window.
+export function resolveClaudeCodeRuntimeModel(modelId: string, settings: LongContextSettings): ClaudeCodeRuntimeModel {
+	if (settings.contextWindow === "1m") return resolveForcedOneMRuntimeModel(modelId) ?? resolveAutoRuntimeModel(modelId, settings);
+	if (settings.contextWindow === "200k") return resolveForcedTwoHundredKRuntimeModel(modelId) ?? resolveAutoRuntimeModel(modelId, settings);
+	return resolveAutoRuntimeModel(modelId, settings);
 }
 
 function resolveAutoRuntimeModel(modelId: string, settings: LongContextSettings): ClaudeCodeRuntimeModel {
@@ -190,38 +195,13 @@ export function buildVariantModels<T extends { id: string; name: string; context
 ): T[] {
 	const result: T[] = [];
 	for (const m of models) {
-		// Unknown model (not in the model tables): keep one default-path entry.
-		// Done before the forced-resolver probes below, which log "hiding it" on
-		// unknown ids — misleading noise for a model we actually keep.
-		if (!MODEL_IDS_IN_ORDER.includes(m.id)) {
-			const runtimeModel = resolveClaudeCodeRuntimeModel(m.id, settings);
-			if (runtimeModel != null) result.push({ ...m, contextWindow: runtimeModel.contextWindow, name: variantName(m.name, runtimeModel.contextWindow) });
-			continue;
-		}
-
-		// Known models always have at least one available window.
-		const available: Array<{ kind: "1m" | "200k"; contextWindow: number }> = [];
-		if (resolveForcedOneMRuntimeModel(m.id) != null) available.push({ kind: "1m", contextWindow: ONE_M_CONTEXT });
-		if (resolveForcedTwoHundredKRuntimeModel(m.id) != null) available.push({ kind: "200k", contextWindow: TWO_HUNDRED_K_CONTEXT });
-
-		// The config default decides which window is unsuffixed; fall back to the sole
-		// available window when the preferred one has no runtime (e.g. Haiku under
-		// "1m", Opus 4.7 under "200k").
-		const defaultRuntime = resolveClaudeCodeRuntimeModel(m.id, settings);
-		const preferredKind: "1m" | "200k" | undefined = defaultRuntime == null
-			? undefined
-			: defaultRuntime.contextWindow === ONE_M_CONTEXT ? "1m" : "200k";
-		const defaultKind = preferredKind != null && available.some((a) => a.kind === preferredKind)
-			? preferredKind
-			: available[0].kind;
-
-		const ordered = [
-			...available.filter((a) => a.kind === defaultKind),
-			...available.filter((a) => a.kind !== defaultKind),
-		];
-		for (const { kind, contextWindow } of ordered) {
-			const id = kind === defaultKind ? m.id : `${m.id}-${kind}`;
-			result.push({ ...m, id, contextWindow, name: variantName(m.name, contextWindow) });
+		const { contextWindow } = resolveClaudeCodeRuntimeModel(m.id, settings);
+		result.push({ ...m, contextWindow, name: variantName(m.name, contextWindow) });
+		if (!MODEL_IDS_IN_ORDER.includes(m.id)) continue;
+		const alternate = contextWindow === ONE_M_CONTEXT ? "200k" : "1m";
+		const runtime = alternate === "200k" ? resolveForcedTwoHundredKRuntimeModel(m.id) : resolveForcedOneMRuntimeModel(m.id);
+		if (runtime) {
+			result.push({ ...m, id: `${m.id}-${alternate}`, contextWindow: runtime.contextWindow, name: variantName(m.name, runtime.contextWindow) });
 		}
 	}
 	return result;

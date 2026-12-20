@@ -2,6 +2,7 @@
 // Extracted so they can be tested without pulling in the full extension runtime.
 
 import type { Message as PiMessage } from "@oh-my-pi/pi-ai";
+import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import type { Message as SessionMessage } from "cc-session-io";
 import { pascalCase } from "change-case";
 
@@ -44,6 +45,29 @@ export function messageContentToText(
 	return hasText ? parts.join("\n") : "";
 }
 
+// OMP delivers background job results and other host notices as developer
+// messages. Claude Code takes both roles through its user input channel.
+export type PromptContent = string | ContentBlockParam[];
+
+export function promptContent(message: PiMessage): PromptContent | null {
+	if (message.role !== "user" && message.role !== "developer") return null;
+	const { content } = message;
+	if (typeof content === "string") return content;
+	if (!content.some(block => block.type === "image")) return messageContentToText(content);
+
+	const blocks: ContentBlockParam[] = [];
+	for (const block of content) {
+		if (block.type === "text" && block.text) blocks.push({ type: "text", text: block.text });
+		else if (block.type === "image" && block.data && block.mimeType) {
+			blocks.push({
+				type: "image",
+				source: { type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data },
+			});
+		}
+	}
+	return blocks.length ? blocks : null;
+}
+
 /** Convert OMP message array to Anthropic API format. */
 export function convertPiMessages(
 	messages: PiMessage[],
@@ -53,7 +77,7 @@ export function convertPiMessages(
 	const sanitizedIds = new Map();
 
 	for (const msg of messages) {
-		if (msg.role === "user") {
+		if (msg.role === "user" || msg.role === "developer") {
 			if (typeof msg.content === "string") {
 				anthropicMessages.push({ role: "user", content: msg.content || "[empty]" });
 			} else if (Array.isArray(msg.content)) {

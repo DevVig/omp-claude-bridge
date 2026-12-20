@@ -2,19 +2,19 @@ import { createAssistantMessageEventStream, toolWireSchema, type AssistantMessag
 import { getBundledModelSlice } from "@oh-my-pi/pi-catalog/models";
 import { buildSessionContext, formatKeyHint, getKeybindings, type CompactionEntry, type ExtensionAPI, type ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
 import { compact } from "@oh-my-pi/pi-agent-core/compaction";
-import { createSdkMcpServer, query, type EffortLevel, type SDKMessage, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
-import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
+import { createSdkMcpServer, query, type SDKMessage, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import type { ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { createSession, deleteSession, repairToolPairing } from "cc-session-io";
 import { appendFileSync, mkdirSync, realpathSync, statSync } from "fs";
 import { homedir } from "os";
 import { dirname, join } from "path";
-import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
-import { buildVariantModels, buildModels, claudeCodeModelId, type ContextWindowMode, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
+import { PROVIDER_ID, promptContent, convertPiMessages } from "./convert.js";
+import { buildVariantModels, buildModels, claudeCodeEffort, claudeCodeModelId, type ContextWindowMode, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX, extractSkillsBlock } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { QueryContext, ctx } from "./query-state.js";
+import { QueryContext, contextForToolResults } from "./query-state.js";
 import { bridgeSession, bridgeSessions, type BridgeSession } from "./bridge-session.js";
 import { loadConfig, type Config } from "./config.js";
 import { extractAgentsAppend } from "./agents-md.js";
@@ -185,57 +185,14 @@ function convertAndImportMessages(
 // Pi doesn't pass tool results directly — it appends them to the context and calls
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
 // debug logging at the extraction boundary.
-function extractAllToolResults(context: Context): McpResult[] {
+function extractAllToolResults(context: Context) {
 	const { results, stopIdx } = _extractAllToolResults(context.messages as unknown as Array<{ role: string; [key: string]: unknown }>);
 	debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs, stopped at index ${stopIdx}`);
 	debug(`extractAllToolResults: all msg roles:`, context.messages.map((m, i) => `[${i}]${m.role}`).join(" "));
 	for (let r = 0; r < results.length; r++) {
 		debug(`extractAllToolResults: result[${r}] id=${results[r].toolCallId}${results[r].isError ? " ERROR" : ""} preview:`, JSON.stringify(results[r].content).slice(0, 150));
 	}
-	return results;
-}
-
-/** Extract the last user message from context as a prompt string. Returns null if last message is not a user message. */
-function extractUserPrompt(messages: Context["messages"]): string | null {
-	const last = messages[messages.length - 1];
-	if (!last || last.role !== "user") return null;
-	if (typeof last.content === "string") return last.content;
-	return messageContentToText(last.content) || "";
-}
-
-/** Extract the last user message as ContentBlockParam[] (preserving images).
- *  Returns null if no images — caller should fall back to string prompt. */
-function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockParam[] | null {
-	const last = messages[messages.length - 1];
-	if (!last || last.role !== "user") return null;
-	if (typeof last.content === "string") {
-		debug(`extractUserPromptBlocks: content is string (length=${last.content.length})`);
-		return null;
-	}
-	if (!Array.isArray(last.content)) {
-		debug(`extractUserPromptBlocks: content is ${typeof last.content}`);
-		return null;
-	}
-	debug(`extractUserPromptBlocks: ${last.content.length} blocks, types=${last.content.map((b: any) => b.type).join(",")}`);
-	let hasImage = false;
-	const blocks: ContentBlockParam[] = [];
-	for (const block of last.content) {
-		if (block.type === "text" && block.text) {
-			blocks.push({ type: "text", text: block.text });
-		} else if (block.type === "image") {
-			debug(`image block: mimeType=${(block as any).mimeType}, data length=${((block as any).data ?? "").length}, keys=${Object.keys(block).join(",")}`);
-			if (!(block as any).data || !(block as any).mimeType) {
-				debug(`image block missing data or mimeType, skipping`);
-				continue;
-			}
-			hasImage = true;
-			blocks.push({
-				type: "image",
-				source: { type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data },
-			});
-		}
-	}
-	return hasImage ? blocks : null;
+	return { results, stopIdx };
 }
 
 async function* wrapPromptStream(blocks: ContentBlockParam[]): AsyncIterable<SDKUserMessage> {
@@ -273,8 +230,8 @@ function extractIsolatedSummaryPrompt(messages: Context["messages"]): string {
 			`(${messages.map((m) => m.role).join(",")})`,
 		);
 	}
-	const promptText = extractUserPrompt(messages);
-	if (!promptText) throw new Error("isolatedStreamFn: summarization prompt is empty");
+	const promptText = promptContent(messages[0]);
+	if (!promptText || typeof promptText !== "string") throw new Error("isolatedStreamFn: expected a text summary prompt");
 	return promptText;
 }
 
@@ -628,19 +585,6 @@ function mapToolArgs(
 let piUI: ExtensionUIContext | null = null;
 const activeQueryContexts = new Set<QueryContext>();
 
-function contextForToolResults(results: McpResult[]): QueryContext | undefined {
-	for (const result of results) {
-		const id = result.toolCallId;
-		if (!id) continue;
-		for (const queryCtx of activeQueryContexts) {
-			if (queryCtx.pendingToolCalls.has(id) || queryCtx.pendingResults.has(id) || queryCtx.turnToolCallIds.includes(id)) {
-				return queryCtx;
-			}
-		}
-	}
-	return undefined;
-}
-
 function resolveMcpTools(context: Context, excludeToolName?: string): {
 	mcpTools: Tool[];
 	customToolNameToSdk: Map<string, string>;
@@ -728,13 +672,6 @@ function logServedContextWindow(label: string, message: SDKMessage, model: Model
 	}
 }
 
-// --- Effort level mapping ---
-// OMP reasoning levels → CC SDK effort levels
-
-const REASONING_TO_EFFORT: Record<string, EffortLevel> = {
-	minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "max", max: "max",
-};
-
 // --- Provider helpers: misc ---
 
 function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse" {
@@ -763,21 +700,8 @@ function parsePartialJson(input: string, fallback: Record<string, unknown>): Rec
 //
 // Note: resetTurnState clears turnSawStreamEvent while the generator may still
 // have queued messages from the previous turn. This is safe because step 3 nulls
-// currentPiStream, so any leftover messages hit the `!ctx().currentPiStream` guard
+// currentPiStream, so any leftover messages hit the `!queryCtx.currentPiStream` guard
 // in consumeQuery and are skipped before resetTurnState runs.
-
-const completedStreams = new WeakSet<object>();
-
-function markStreamComplete(stream: AssistantMessageEventStream | null): void {
-	if (stream) completedStreams.add(stream as object);
-}
-
-function claimCurrentPiStream(stream: AssistantMessageEventStream, label: string, c: QueryContext): void {
-	if (c.currentPiStream && !completedStreams.has(c.currentPiStream as object)) {
-		debug(`WARNING: currentPiStream overwritten before terminal event (${label}); activeQuery=${Boolean(c.activeQuery)} pendingHandlers=${c.pendingToolCalls.size}`);
-	}
-	c.currentPiStream = stream;
-}
 
 function ensureTurnStarted(c: QueryContext): void {
 	if (!c.turnStarted && c.currentPiStream && c.turnOutput) {
@@ -793,7 +717,6 @@ function finalizeCurrentStream(c: QueryContext, stopReason?: string): void {
 	const reason = stopReason === "length" ? "length" : "stop";
 	const stream = c.currentPiStream;
 	stream!.push({ type: "done", reason, message: c.turnOutput });
-	markStreamComplete(stream);
 	stream!.end();
 	c.currentPiStream = null;
 }
@@ -897,7 +820,6 @@ function processStreamEvent(
 		c.turnOutput.stopReason = "toolUse";
 		const stream = c.currentPiStream;
 		stream!.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
 		stream!.end();
 		c.currentPiStream = null;
 
@@ -964,7 +886,6 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 		c.turnOutput.stopReason = "toolUse";
 		const stream = c.currentPiStream;
 		stream.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
 		stream.end();
 		c.currentPiStream = null;
 	}
@@ -1038,25 +959,17 @@ async function consumeQuery(
 function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
 
-	// DEBUG: trace followUp message triggering
-	const lastMsgRole = context.messages[context.messages.length - 1]?.role;
-	debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
-
-	const activeQuery = ctx().activeQuery !== null;
-	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
-	const resultCtx = allResults.length > 0 ? contextForToolResults(allResults) : undefined;
 	const session = bridgeSession(options?.sessionId, options?.providerSessionState);
-	const isReentrantUserQuery = activeQuery && lastMsgRole === "user" && allResults.length === 0;
-	if (isReentrantUserQuery) {
-		debug(`provider: active query user-only call treated as reentrant fresh query, waitingHandlers=${ctx().pendingToolCalls.size}, ctx.msgs=${context.messages.length}`);
-	}
+	const turn = activeQueryContexts.size ? extractAllToolResults(context) : undefined;
+	const resultCtx = turn?.results.length ? contextForToolResults(activeQueryContexts, session, turn.results) : undefined;
 
 	// --- Tool result delivery ---
 	// Pi appends tool results to context and calls back. Extract this turn's results
 	// (everything after the last assistant message) and match against waiting MCP
 	// handlers. Results that arrive before their handler get queued in pendingResults.
-	if (resultCtx) {
-		claimCurrentPiStream(stream, "tool-result", resultCtx);
+	if (resultCtx && turn) {
+		const allResults = turn.results;
+		resultCtx.currentPiStream = stream;
 		resultCtx.resetTurnState(model);
 		debug(`provider: tool results, ${allResults.length} results, ${resultCtx.pendingToolCalls.size} waiting handlers, ctx.msgs=${context.messages.length}`);
 		for (const result of allResults) {
@@ -1081,24 +994,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			piUI?.notify(`Claude bridge: ${resultCtx.pendingToolCalls.size} tool handler(s) still waiting — provider may be stuck`, "warning");
 		}
 
-		// Detect user messages (steer/followUp) that pi injected into context
-		// during the active query. This happens when:
-		//   - User sends a steer while a tool is executing; pi drains the steer
-		//     queue at the turn boundary and appends it to context alongside the
-		//     tool result, then calls the provider again.
-		//   - A followUp is delivered between tool-result turns.
-		// The bridge can't forward these mid-query (the SDK query is in progress),
-		// so we save them for replay as continuation queries after consumeQuery ends.
-		if (lastMsgRole === "user") {
-			const userPrompt = extractUserPrompt(context.messages);
-			if (userPrompt) {
-				resultCtx.deferredUserMessages.push(userPrompt);
-				debug(`provider: deferred user message for replay after query: ${userPrompt.slice(0, 60)}`);
-			}
-		}
-
-		if (resultCtx.ownedSession?.state) resultCtx.ownedSession.state.cursor = context.messages.length;
-		resultCtx.latestCursor = Math.max(resultCtx.latestCursor, context.messages.length);
+		// OMP may interleave queued steers and background job deliveries with
+		// the tool results. Replay them in order once the SDK query finishes.
+		resultCtx.recordToolTurn(context.messages, turn.stopIdx);
 		return stream;
 	}
 
@@ -1109,61 +1007,37 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	if (lastMsg?.role === "toolResult") {
 		debug(`provider: orphaned tool result after abort, emitting end_turn`);
 		if (session.state) session.state.cursor = context.messages.length;
-		const c = ctx();  // capture current context for the microtask
-		queueMicrotask(() => {
-			c.resetTurnState(model);
-			stream.push({ type: "done", reason: "stop", message: c.turnOutput });
-			markStreamComplete(stream);
-			stream.end();
-		});
+		stream.push({ type: "done", reason: "stop", message: newAssistantOutput(model, "", "stop") });
+		stream.end();
 		return stream;
 	}
 
 	// --- Fresh query ---
 
-	// 1. Determine reentrancy. Reentrant queries get their own QueryContext so
-	//    background subagents can run concurrently with the parent query.
-	const isReentrant = activeQuery;
-	const queryCtx = isReentrant ? new QueryContext() : ctx();
-	debug(`provider: fresh query setup, isReentrant=${isReentrant}, session=${session.id ?? "none"}, activeContexts=${activeQueryContexts.size}`);
-
-	// 2. Fresh child context — constructor already gave us clean Maps and empty
-	//    arrays. For a reused top-level context, clear explicitly.
-	claimCurrentPiStream(stream, "fresh-query", queryCtx);
-	queryCtx.pendingToolCalls.clear();
-	queryCtx.pendingResults.clear();
-	queryCtx.deferredUserMessages = [];
+	const queryCtx = new QueryContext(session, context.messages.length, options?.parentSessionId !== undefined);
+	debug(`provider: fresh query setup, session=${session.id ?? "none"}, activeContexts=${activeQueryContexts.size}`);
+	queryCtx.currentPiStream = stream;
 	queryCtx.resetTurnState(model);
-	queryCtx.latestCursor = 0;
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
 	const cwd = options?.cwd ?? process.cwd();
 	const syncResult = syncSession(session, context.messages, cwd, customToolNameToSdk, model.id);
 	const ownedSession = syncResult.preserveSession ? null : session;
-	queryCtx.ownedSession = ownedSession;
 	const { sessionId: resumeSessionId } = syncResult;
-	const promptBlocks = extractUserPromptBlocks(context.messages);
-	let promptText = extractUserPrompt(context.messages) ?? "";
-
-	// Guard: empty prompt means the last context message isn't a user message.
-	// This should never happen with per-query state — dump diagnostics if it does.
-	if (!promptText && !promptBlocks) {
+	let input = lastMsg && promptContent(lastMsg);
+	if (!input) {
 		diagDump("empty_prompt", {
 			contextLength: context.messages.length,
 			lastMsgRole: lastMsg?.role,
-			isReentrant,
 			activeQueryContexts: activeQueryContexts.size,
-			activeQueryExists: queryCtx.activeQuery !== null,
 			session: session.state ? { sessionId: session.state.sessionId.slice(0, 8), cursor: session.state.cursor } : null,
 			messageRoles: context.messages.map((m, i) => `[${i}]${m.role}`).join(" "),
 		});
 		// Recover: use a continuation prompt so the SDK doesn't send an empty text block
-		promptText = "[continue]";
+		input = "[continue]";
 	}
 
-	const prompt: string | AsyncIterable<SDKUserMessage> = promptBlocks
-		? wrapPromptStream(promptBlocks)
-		: promptText;
+	const prompt = typeof input === "string" ? input : wrapPromptStream(input);
 	const mcpServers = buildMcpServers(mcpTools, queryCtx);
 	const appendSystemPrompt = providerSettings.appendSystemPrompt !== false;
 	const agentsAppend = appendSystemPrompt ? extractAgentsAppend() : undefined;
@@ -1182,11 +1056,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 
-	const reasoning = options?.disableReasoning ? undefined : options?.reasoning;
-	const mappedEffort = reasoning && model.thinking?.effortMap?.[reasoning];
-	const effort = mappedEffort === "xhigh"
-		? mappedEffort
-		: reasoning && (REASONING_TO_EFFORT[mappedEffort ?? reasoning] ?? REASONING_TO_EFFORT[reasoning]);
+	const effort = options?.disableReasoning ? undefined : claudeCodeEffort(model.thinking, options?.reasoning);
 
 	// cliModel is the actual id sent to Claude Code (may carry [1m]); model.id is the
 	// pi-registered id. Log cliModel so debug lines reflect what CC actually received.
@@ -1231,30 +1101,26 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 		`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${effort ?? "default"}`,
 		`appendSys=${appendSystemPrompt} strictMcp=${strictMcpConfigEnabled}`,
-		`prompt=${promptText.slice(0, 60)}${promptBlocks ? " [+images]" : ""}`);
+		`prompt=${typeof input === "string" ? input.slice(0, 60) : "[+images]"}`);
 
-	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
 	const sdkQuery = query({ prompt, options: queryOptions });
-	queryCtx.activeQuery = sdkQuery;
+	let activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
-
-	// 4. Capture context for abort handling
-	const abortCtx = queryCtx;
 
 	const requestAbort = () => {
 		// interrupt() asks the CLI to stop gracefully; close() kills it immediately.
 		// Both are needed — interrupt alone lets the current API call finish.
-		void sdkQuery.interrupt().catch(() => {});
-		try { sdkQuery.close(); } catch {}
+		void activeQuery.interrupt().catch(() => {});
+		try { activeQuery.close(); } catch {}
 	};
 	const onAbort = () => {
 		wasAborted = true;
 		// Prevent stale deferred messages from being replayed after the abort
-		abortCtx.deferredUserMessages = [];
-		for (const pending of abortCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Operation aborted" }] }); }
-		abortCtx.pendingToolCalls.clear();
-		abortCtx.pendingResults.clear();
+		queryCtx.deferredUserMessages = [];
+		for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Operation aborted" }] }); }
+		queryCtx.pendingToolCalls.clear();
+		queryCtx.pendingResults.clear();
 		requestAbort();
 	};
 	if (options?.signal) {
@@ -1278,7 +1144,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				}
 				const stream = queryCtx.currentPiStream;
 				stream?.push({ type: "error", reason: "aborted", error: queryCtx.turnOutput! });
-				markStreamComplete(stream);
 				stream?.end();
 				queryCtx.currentPiStream = null;
 				return;
@@ -1292,7 +1157,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (syncResult.preserveSession) {
 				debug(`provider: query done, keeping captured session ${capturedSessionId?.slice(0, 8) ?? "none"} out of preserved session`);
 			} else if (ownSessionId) {
-				const cursor = Math.max(context.messages.length, queryCtx.latestCursor, session.state?.cursor ?? 0);
+				const cursor = queryCtx.cursor;
 				debug(`provider: query done, session=${ownSessionId.slice(0, 8)}, cursor=${cursor}`);
 				session.state = { sessionId: ownSessionId, cursor, cwd };
 			}
@@ -1301,7 +1166,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			try {
 				while (queryCtx.deferredUserMessages.length > 0 && !wasAborted) {
 					const steerPrompt = queryCtx.deferredUserMessages.shift()!;
-					debug(`provider: replaying deferred user message: ${steerPrompt.slice(0, 60)}`);
+					debug(`provider: replaying deferred message: ${typeof steerPrompt === "string" ? steerPrompt.slice(0, 60) : "[+images]"}`);
 					queryCtx.resetTurnState(model);
 
 					const resumeId = ownSessionId;
@@ -1311,16 +1176,19 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					}
 
 					const contOptions = { ...queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
-					const contQuery = query({ prompt: steerPrompt, options: contOptions });
-					queryCtx.activeQuery = contQuery;
+					const contQuery = query({
+						prompt: typeof steerPrompt === "string" ? steerPrompt : wrapPromptStream(steerPrompt),
+						options: contOptions,
+					});
+					activeQuery = contQuery;
 
-					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, prompt=${steerPrompt.slice(0, 60)}`);
+					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}`);
 
 					try {
 						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => wasAborted, queryCtx);
 						ownSessionId = contSid ?? resumeId;
 						if (!syncResult.preserveSession) {
-							session.state = { sessionId: ownSessionId, cursor: session.state?.cursor ?? 0, cwd };
+							session.state = { sessionId: ownSessionId, cursor: queryCtx.cursor, cwd };
 						}
 					} catch (contError) {
 						debug(`provider: continuation query error:`, contError);
@@ -1330,17 +1198,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					}
 				}
 			} finally {
-				queryCtx.activeQuery = sdkQuery;
+				activeQuery = sdkQuery;
 				if (syncResult.preserveSession && ownSessionId && ownSessionId !== session.state?.sessionId) {
 					deleteSession(ownSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
 					debug(`provider: deleted ephemeral session ${ownSessionId.slice(0, 8)} to preserve session`);
 				}
 			}
 
-			if (!isReentrant && queryCtx.activeQuery === sdkQuery) {
-				debug("provider: clearing activeQuery before final stream completion");
-				queryCtx.activeQuery = null;
-			}
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);
 		})
 		.catch((error) => {
@@ -1355,29 +1219,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				queryCtx.turnOutput.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				queryCtx.turnOutput.errorMessage = error instanceof Error ? error.message : String(error);
 			}
-			if (!isReentrant && queryCtx.activeQuery === sdkQuery) {
-				for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Query ended" }] }); }
-				queryCtx.pendingToolCalls.clear();
-				queryCtx.pendingResults.clear();
-				debug("provider: clearing activeQuery before error stream completion");
-				queryCtx.activeQuery = null;
-			}
 			const stream = queryCtx.currentPiStream;
 			stream?.push({ type: "error", reason: (queryCtx.turnOutput?.stopReason ?? "error") as "aborted" | "error", error: queryCtx.turnOutput! });
-			markStreamComplete(stream);
 			stream?.end();
 			queryCtx.currentPiStream = null;
 		})
 		.finally(() => {
 			if (options?.signal) options.signal.removeEventListener("abort", onAbort);
-			if (queryCtx.activeQuery === sdkQuery) {
-				// Drain pending handlers for this query
-				for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Query ended" }] }); }
-				queryCtx.pendingToolCalls.clear();
-				queryCtx.pendingResults.clear();
-				queryCtx.activeQuery = null;
-			}
 			activeQueryContexts.delete(queryCtx);
+			for (const pending of queryCtx.pendingToolCalls.values()) pending.resolve({ content: [{ type: "text", text: "Query ended" }] });
 			sdkQuery.close();
 		});
 
@@ -1431,8 +1281,7 @@ async function promptAndWait(
 		? extractSkillsBlock(options.systemPrompt) : undefined;
 
 	// Effort
-	const effort = options?.thinking && options.thinking !== "off"
-		? REASONING_TO_EFFORT[options.thinking] : undefined;
+	const effort = claudeCodeEffort(model?.thinking, options?.thinking);
 
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 

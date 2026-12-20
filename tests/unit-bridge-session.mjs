@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { bridgeSession, bridgeSessions } from "../src/bridge-session.ts";
+import { BridgeSession, bridgeSession, bridgeSessions } from "../src/bridge-session.ts";
+import { convertPiMessages, promptContent } from "../src/convert.ts";
+import { extractAllToolResults } from "../src/extract-tool-results.ts";
+import { QueryContext, contextForToolResults } from "../src/query-state.ts";
 
 test("each provider sessionId owns its Claude Code session", () => {
 	const mainStates = new Map();
@@ -46,4 +49,50 @@ test("requests without a sessionId share nothing", () => {
 	const states = new Map();
 	assert.notEqual(bridgeSession(undefined, states), bridgeSession(undefined, states));
 	assert.equal(states.size, 0);
+});
+
+test("a copied tool result cannot take over another session's waiting or resumed stream", () => {
+	const main = new BridgeSession("main");
+	const side = new BridgeSession("main:side:conversation:topic");
+	const parent = new QueryContext(main, 1, false);
+	parent.turnToolCallIds.push("read-1");
+	const queries = new Set([parent]);
+	const results = [{ toolCallId: "read-1", content: [] }];
+	assert.equal(contextForToolResults(queries, side, results), undefined);
+	assert.equal(contextForToolResults(queries, main, results), parent);
+	parent.currentPiStream = {};
+	assert.equal(contextForToolResults(queries, main, results), undefined);
+	const child = new QueryContext(side, 4, true);
+	child.turnToolCallIds.push("read-1");
+	queries.add(child);
+	assert.equal(contextForToolResults(queries, side, results), child);
+});
+
+test("a side tool round leaves the cursor at the question OMP replays on follow-up", () => {
+	const question = [{ role: "developer", content: "side rules" }, { role: "user", content: "read the file" }];
+	const messages = [...question, { role: "assistant", content: [] }, { role: "toolResult", toolCallId: "read-1", content: "42" }];
+	const side = new QueryContext(new BridgeSession("side"), question.length, true);
+	side.recordToolTurn(messages, 2);
+	const replay = [...question, { role: "assistant", content: "42" }];
+	assert.deepEqual(replay.slice(side.cursor), [{ role: "assistant", content: "42" }]);
+});
+
+test("developer job results reach both live prompts and rebuilt Claude history", () => {
+	const notice = { role: "developer", content: [{ type: "text", text: "Job complete: 42" }] };
+	assert.equal(promptContent(notice), "Job complete: 42");
+	assert.deepEqual(convertPiMessages([notice]).anthropicMessages, [{ role: "user", content: notice.content }]);
+});
+
+test("tool delivery queues all intervening host notices and steers, not earlier prompts", () => {
+	const messages = [
+		{ role: "user", content: "start" },
+		{ role: "assistant", content: [] },
+		{ role: "developer", content: "job complete" },
+		{ role: "toolResult", toolCallId: "read-1", content: "42" },
+		{ role: "user", content: "now summarize" },
+	];
+	const query = new QueryContext(new BridgeSession("main"), 1, false);
+	query.recordToolTurn(messages, extractAllToolResults(messages).stopIdx);
+	assert.deepEqual(query.deferredUserMessages, ["job complete", "now summarize"]);
+	assert.equal(query.cursor, messages.length);
 });

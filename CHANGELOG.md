@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subagents and `/btw` side requests no longer overwrite the main agent's
   resume cursor, get their prior history imported, and replay deferred steers
   against their own session.
+- `/btw` follow-ups retain context after tool calls, and background task
+  results reach the parent conversation.
+- Opus models with native `xhigh` no longer run at `max` when `xhigh` is selected.
+- Haiku 4.5 and Opus 4.7 use their only available window even when the
+  configured default prefers the other window.
 
 ## [0.8.1] - 2026-07-07
 
