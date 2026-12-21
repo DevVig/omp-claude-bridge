@@ -1200,9 +1200,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 						if (!syncResult.preserveSession) {
 							session.state = { sessionId: ownSessionId, cursor: queryCtx.cursor, cwd };
 						}
-					} catch (contError) {
-						debug(`provider: continuation query error:`, contError);
-						break;
 					} finally {
 						contQuery.close();
 					}
@@ -1226,18 +1223,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		})
 		.catch((error) => {
 			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}, error=`, error);
-			if (ownedSession) {
-				ownedSession.state = (wasAborted || options?.signal?.aborted) && ownedSession.state
-					? { ...ownedSession.state, needsRebuild: true, forceRotate: true }
-					: null;
-			}
+			if (wasAborted || options?.signal?.aborted) return emitAbortedResult();
+			if (ownedSession) ownedSession.state = null;
 			queryCtx.deferredUserMessages = [];
 			if (queryCtx.turnOutput) {
-				queryCtx.turnOutput.stopReason = options?.signal?.aborted ? "aborted" : "error";
+				queryCtx.turnOutput.stopReason = "error";
 				queryCtx.turnOutput.errorMessage = error instanceof Error ? error.message : String(error);
 			}
 			const stream = queryCtx.currentPiStream;
-			stream?.push({ type: "error", reason: (queryCtx.turnOutput?.stopReason ?? "error") as "aborted" | "error", error: queryCtx.turnOutput! });
+			stream?.push({ type: "error", reason: "error", error: queryCtx.turnOutput! });
 			stream?.end();
 			queryCtx.currentPiStream = null;
 		})

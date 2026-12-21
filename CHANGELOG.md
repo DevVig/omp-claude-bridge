@@ -21,6 +21,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Cancelling while a deferred steer replays now ends the turn as aborted and
   marks the session for a rebuild, instead of reporting a normal stop and
   committing the interrupted session.
+- If a deferred steer fails during replay, the bridge now reports the error
+  instead of returning an empty successful response.
 - Side requests release their session state when they finish, so OMP's
   provider-state map no longer keeps an entry per `/btw` or IRC request.
 - Opus models with native `xhigh` no longer run at `max` when `xhigh` is selected.
