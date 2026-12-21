@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildVariantModels, claudeCodeModelId, parseVariantId } from "../src/models.ts";
+import { buildModels, buildVariantModels, claudeCodeEffort, claudeCodeModelId, parseVariantId } from "../src/models.ts";
 
 // Minimal stand-ins for pi-ai model entries (buildVariantModels reads id, name,
 // contextWindow and spreads the rest through to each variant).
@@ -14,6 +14,29 @@ const MODELS = [
 	{ id: "claude-sonnet-4-6", name: "Sonnet 4.6", contextWindow: 200_000 },
 	{ id: "claude-haiku-4-5", name: "Haiku 4.5", contextWindow: 200_000 },
 ];
+
+test("Sonnet 4.6 retains the bridge's xhigh effort on both windows", () => {
+	const catalogModel = {
+		id: "claude-sonnet-4-6",
+		name: "Sonnet 4.6",
+		thinking: { mode: "anthropic-adaptive", efforts: ["low", "medium", "high"] },
+	};
+	const models = buildVariantModels(buildModels([catalogModel]), settings("auto"));
+	assert.deepEqual(models.map(({ id, thinking }) => [id, thinking.efforts.at(-1), thinking.effortMap.xhigh]), [
+		["claude-sonnet-4-6", "xhigh", "max"],
+		["claude-sonnet-4-6-1m", "xhigh", "max"],
+	]);
+	assert.deepEqual(catalogModel.thinking.efforts, ["low", "medium", "high"]);
+});
+
+test("native Opus xhigh is distinct from max; Sonnet uses its override", () => {
+	const thinking = { mode: "anthropic-adaptive", efforts: ["low", "medium", "high", "xhigh", "max"] };
+	const models = buildModels(["claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-5"].map(id => ({ id, thinking })));
+	for (const model of models) {
+		assert.equal(claudeCodeEffort(model.thinking, "xhigh"), model.id === "claude-sonnet-5" ? "max" : "xhigh");
+		assert.equal(claudeCodeEffort(model.thinking, "max"), "max");
+	}
+});
 
 const settings = (contextWindow, extra = {}) => ({ plan: "pro", longContextExtraUsage: false, contextWindow, ...extra });
 const variants = (contextWindow, extra) => buildVariantModels(MODELS, settings(contextWindow, extra));
@@ -111,9 +134,12 @@ test("claudeCodeModelId: a suffixed id forces its window regardless of config", 
 	assert.equal(claudeCodeModelId({ id: "claude-opus-4-6-1m" }, settings("auto")), "claude-opus-4-6[1m]");
 });
 
-test("claudeCodeModelId throws when a model has no runtime for the requested window", () => {
+test("single-window picker entries can be invoked even when the preference is unavailable", () => {
+	assert.equal(claudeCodeModelId(byId("1m")["claude-haiku-4-5"], settings("1m")), "claude-haiku-4-5");
+	assert.equal(claudeCodeModelId(byId("200k")["claude-opus-4-7"], settings("200k")), "claude-opus-4-7");
+});
+
+test("claudeCodeModelId rejects an explicitly requested unsupported suffix", () => {
 	assert.throws(() => claudeCodeModelId({ id: "claude-haiku-4-5-1m" }, settings("auto")));
 	assert.throws(() => claudeCodeModelId({ id: "claude-opus-4-7-200k" }, settings("auto")));
-	assert.throws(() => claudeCodeModelId({ id: "claude-haiku-4-5" }, settings("1m")));
-	assert.throws(() => claudeCodeModelId({ id: "claude-opus-4-7" }, settings("200k")));
 });

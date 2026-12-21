@@ -1,12 +1,6 @@
-// Query state: QueryContext class + context stack.
-//
-// All per-query and per-turn mutable state lives here. Reentrant queries
-// (subagents) push the parent context onto a stack and get a fresh instance.
-// Adding a new field = one property on the class.
-//
-// Extracted from index.ts so tests can import without activating the extension.
-
-import type { AssistantMessage, AssistantMessageEventStream, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, AssistantMessageEventStream, Context, Model } from "@oh-my-pi/pi-ai";
+import { promptContent, type PromptContent } from "./convert.js";
+import type { BridgeSession } from "./bridge-session.js";
 import type { McpResult } from "./extract-tool-results.js";
 
 export interface PendingToolCall {
@@ -16,14 +10,24 @@ export interface PendingToolCall {
 
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
-	activeQuery: unknown | null = null;
+	constructor(readonly session: BridgeSession, public cursor: number, readonly sideRequest: boolean) {}
+
 	currentPiStream: AssistantMessageEventStream | null = null;
-	latestCursor = 0;
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];
 	nextHandlerIdx = 0;
-	deferredUserMessages: string[] = [];
+	deferredUserMessages: PromptContent[] = [];
+
+	recordToolTurn(messages: Context["messages"], lastAssistant: number): void {
+		// Side conversations replay just the question and answer, not the
+		// intermediate tools. Their cursor must stay at the original prompt.
+		if (!this.sideRequest) this.cursor = messages.length;
+		for (let i = lastAssistant + 1; i < messages.length; i++) {
+			const prompt = promptContent(messages[i]);
+			if (prompt) this.deferredUserMessages.push(prompt);
+		}
+	}
 
 	// Per-turn (reset together)
 	turnOutput: AssistantMessage | null = null;
@@ -52,29 +56,16 @@ export class QueryContext {
 	}
 }
 
-let _ctx = new QueryContext();
-const contextStack: QueryContext[] = [];
-
-export function ctx(): QueryContext { return _ctx; }
-
-export function stackDepth(): number { return contextStack.length; }
-
-export function pushContext(): void {
-	if (!_ctx.activeQuery) throw new Error("pushContext() called with no active query");
-	contextStack.push(_ctx);
-	_ctx = new QueryContext();
-}
-
-export function popContext(): void {
-	if (contextStack.length === 0) throw new Error("popContext() called with empty stack");
-	const parent = contextStack[contextStack.length - 1];
-	parent.deferredUserMessages.push(..._ctx.deferredUserMessages);
-	_ctx = contextStack.pop()!;
-}
-
-// Test-only: drop all state so test files can start from a clean module.
-// Not called from production.
-export function resetStack(): void {
-	_ctx = new QueryContext();
-	contextStack.length = 0;
+export function contextForToolResults(
+	queries: Set<QueryContext>, session: BridgeSession, results: McpResult[],
+): QueryContext | undefined {
+	for (const query of queries) {
+		// A side request can copy a parent's entire tool turn, including IDs.
+		// Only a suspended stream in the same session can accept delivery.
+		if (query.currentPiStream) continue;
+		if (query.session !== session && (query.session.id || session.id)) continue;
+		for (const { toolCallId: id } of results) {
+			if (id && (query.pendingToolCalls.has(id) || query.turnToolCallIds.includes(id))) return query;
+		}
+	}
 }

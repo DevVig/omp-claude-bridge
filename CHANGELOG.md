@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Ported the provider and AskClaude renderer to Oh My Pi 19.2.1. The bridge
+  now uses OMP's bundled catalog, native streaming and tool-schema APIs, and
+  reactive text nodes for AskClaude's call and result previews.
+
+### Fixed
+- Each OMP provider session now keeps its own Claude Code session. In-process
+  subagents and `/btw` side requests no longer overwrite the main agent's
+  resume cursor, get their prior history imported, and replay deferred steers
+  against their own session.
+- `/btw` follow-ups retain context after tool calls, and background task
+  results reach the parent conversation.
+- Cancelling while a deferred steer replays now ends the turn as aborted and
+  marks the session for a rebuild, instead of reporting a normal stop and
+  committing the interrupted session.
+- If a deferred steer fails during replay, the bridge now reports the error
+  instead of returning an empty successful response.
+- Side requests release their session state when they finish, so OMP's
+  provider-state map no longer keeps an entry per `/btw` or IRC request.
+- Opus models with native `xhigh` no longer run at `max` when `xhigh` is selected.
+- Haiku 4.5 and Opus 4.7 use their only available window even when the
+  configured default prefers the other window.
+
 ## [0.8.1] - 2026-07-07
 
 ### Fixed

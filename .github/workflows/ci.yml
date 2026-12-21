@@ -32,3 +32,6 @@ jobs:
 
       - name: Unit tests
         run: bun run test
+
+      - name: OMP model discovery without development peers
+        run: bun run test:omp

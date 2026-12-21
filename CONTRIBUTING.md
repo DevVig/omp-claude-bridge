@@ -14,20 +14,20 @@ bun install        # or: npm install
 Requirements:
 - Node.js >= 20
 - [Bun](https://bun.sh) (recommended) or npm
-- An Oh My Pi install for end-to-end testing ([omp.sh](https://omp.sh))
+- [Oh My Pi](https://omp.sh/) 19.2.1 or newer in the 19.x series for end-to-end testing
 
 ## Developing against a live Oh My Pi
 
 Point Oh My Pi at your working copy so changes load on the next run:
 
 ```bash
-pi install /absolute/path/to/omp-claude-bridge
+omp plugin link ./omp-claude-bridge  # Run from the parent directory.
 ```
 
 Enable debug logging while iterating:
 
 ```bash
-CLAUDE_BRIDGE_DEBUG=1 pi --list-models claude-bridge
+CLAUDE_BRIDGE_DEBUG=1 omp models claude-bridge
 # logs -> ~/.omp/agent/claude-bridge.log
 ```
 
@@ -39,6 +39,12 @@ bun run test        # node --test unit suite
 ```
 
 Please make sure both pass. CI runs the same two checks on every pull request.
+
+For changes to OMP imports or provider registration, run `bun run test:omp`.
+It checks model discovery with the project's OMP CLI and only the bridge's
+runtime dependencies. To check a standalone OMP binary instead, run
+`node --test tests/omp-discovery.mjs` with that binary on `PATH`.
+Neither check needs a Claude login or sends a prompt.
 
 ## Coding guidelines
 
