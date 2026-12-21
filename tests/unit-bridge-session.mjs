@@ -28,6 +28,22 @@ test("each provider sessionId owns its Claude Code session", () => {
 	assert.equal(bridgeSessions.size, 0);
 });
 
+test("releasing a side request drops only its own entry", () => {
+	const states = new Map();
+	const main = bridgeSession("main", states);
+	const side = bridgeSession("main:side:1", states);
+	side.state = { sessionId: "cc-side", cursor: 3, cwd: "/repo" };
+
+	// OMP calls the hook on every entry with the finished side request's id.
+	for (const state of states.values()) state.releaseSession?.("main:side:1");
+
+	assert.deepEqual([...states.keys()], ["claude-bridge:main"]);
+	assert.deepEqual([...bridgeSessions.keys()], ["main"]);
+	assert.equal(side.state, null);
+	assert.equal(bridgeSession("main", states), main);
+	main.close();
+});
+
 test("AskClaude finds the provider's session by sessionId", () => {
 	const states = new Map();
 	const provider = bridgeSession("main", states);

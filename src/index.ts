@@ -1123,6 +1123,22 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		queryCtx.pendingResults.clear();
 		requestAbort();
 	};
+	// An abort lands either before the first query completes or while a deferred
+	// steer replays as a continuation. Both paths must invalidate the session and
+	// emit the aborted result — finalizeCurrentStream would report a normal stop.
+	const emitAbortedResult = () => {
+		if (ownedSession?.state) ownedSession.state = { ...ownedSession.state, needsRebuild: true, forceRotate: true };
+		queryCtx.deferredUserMessages = [];
+		debug(`provider: abort detected, marked session needsRebuild + forceRotate`);
+		if (queryCtx.turnOutput) {
+			queryCtx.turnOutput.stopReason = "aborted";
+			queryCtx.turnOutput.errorMessage = "Operation aborted";
+		}
+		const abortedStream = queryCtx.currentPiStream;
+		abortedStream?.push({ type: "error", reason: "aborted", error: queryCtx.turnOutput! });
+		abortedStream?.end();
+		queryCtx.currentPiStream = null;
+	};
 	if (options?.signal) {
 		if (options.signal.aborted) onAbort();
 		else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -1135,17 +1151,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 			// --- Abort detection in normal completion path ---
 			if (wasAborted || options?.signal?.aborted) {
-				if (ownedSession?.state) ownedSession.state = { ...ownedSession.state, needsRebuild: true, forceRotate: true };
-				queryCtx.deferredUserMessages = [];
-				debug(`provider: abort detected, marked session needsRebuild + forceRotate`);
-				if (queryCtx.turnOutput) {
-					queryCtx.turnOutput.stopReason = "aborted";
-					queryCtx.turnOutput.errorMessage = "Operation aborted";
-				}
-				const stream = queryCtx.currentPiStream;
-				stream?.push({ type: "error", reason: "aborted", error: queryCtx.turnOutput! });
-				stream?.end();
-				queryCtx.currentPiStream = null;
+				emitAbortedResult();
 				return;
 			}
 
@@ -1186,7 +1192,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 					try {
 						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => wasAborted, queryCtx);
+						// Keep the id for the preserveSession cleanup below, but don't commit
+						// an aborted continuation: consumeQuery returns normally on abort and
+						// the JSONL is left mid-turn.
 						ownSessionId = contSid ?? resumeId;
+						if (wasAborted || options?.signal?.aborted) break;
 						if (!syncResult.preserveSession) {
 							session.state = { sessionId: ownSessionId, cursor: queryCtx.cursor, cwd };
 						}
@@ -1203,6 +1213,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					deleteSession(ownSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
 					debug(`provider: deleted ephemeral session ${ownSessionId.slice(0, 8)} to preserve session`);
 				}
+			}
+
+			// An abort during the replay above reaches here, since consumeQuery
+			// returns normally once wasAborted flips.
+			if (wasAborted || options?.signal?.aborted) {
+				emitAbortedResult();
+				return;
 			}
 
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);

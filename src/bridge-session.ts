@@ -31,10 +31,25 @@ export interface SessionState {
 // map, which closes them on new/switched/fresh sessions and on dispose.
 export class BridgeSession implements ProviderSessionState {
 	state: SessionState | null = null;
+	// OMP's providerSessionState map, so releaseSession can drop this session's
+	// own entry. Only set once the host hands the map to bridgeSession().
+	private states?: Map<string, ProviderSessionState>;
 	constructor(readonly id?: string) {}
+	/** OMP releases a side request's routing session once its final request
+	 *  settles, iterating every map entry. Only our own id is ours to drop —
+	 *  other ids belong to the main agent and to sibling side requests. */
+	releaseSession(sessionId: string): void {
+		if (!this.id || sessionId !== this.id) return;
+		this.states?.delete(`${PROVIDER_ID}:${this.id}`);
+		this.close();
+	}
 	close(): void {
 		this.state = null;
 		if (this.id && bridgeSessions.get(this.id) === this) bridgeSessions.delete(this.id);
+	}
+	/** @internal — called by bridgeSession() when the host passes its map. */
+	trackIn(states: Map<string, ProviderSessionState>): void {
+		this.states = states;
 	}
 }
 
@@ -44,7 +59,10 @@ export function bridgeSession(sessionId: string | undefined, states?: Map<string
 	const session = (sessionId && bridgeSessions.get(sessionId)) || new BridgeSession(sessionId);
 	if (sessionId) {
 		bridgeSessions.set(sessionId, session);
-		states?.set(`${PROVIDER_ID}:${sessionId}`, session);
+		if (states) {
+			states.set(`${PROVIDER_ID}:${sessionId}`, session);
+			session.trackIn(states);
+		}
 	}
 	return session;
 }
